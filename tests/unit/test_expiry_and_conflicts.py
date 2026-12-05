@@ -41,25 +41,33 @@ class ExpiryTests(unittest.TestCase):
         self.repo = LinkRepository(":memory:")
         self.svc = LinkService(self.repo, Settings(), clock=self.clock)
 
-    def test_no_ttl_never_expires(self):
+    def test_omitted_expiration_never_expires(self):
         link = self.svc.create_link("https://a.example")
         self.assertIsNone(link.expires_at)
         self.clock.now += timedelta(days=3650)
         self.assertEqual(self.svc.resolve(link.code), "https://a.example")
 
     def test_expired_link_raises_and_is_not_counted(self):
-        link = self.svc.create_link("https://a.example", ttl_seconds=60)
-        self.assertEqual(link.expires_at, self.clock.now + timedelta(seconds=60))
+        expires_at = self.clock.now + timedelta(seconds=60)
+        link = self.svc.create_link("https://a.example", expires_at=expires_at.isoformat())
+        self.assertEqual(link.expires_at, expires_at)
         self.assertEqual(self.svc.resolve(link.code), "https://a.example")
         self.clock.now += timedelta(seconds=61)
         with self.assertRaises(LinkExpired):
             self.svc.resolve(link.code)
         self.assertEqual(self.svc.get_stats(link.code)["total_clicks"], 1)
 
-    def test_ttl_validation(self):
-        for bad in [0, 59, 365 * 24 * 3600 + 1, "60", 1.5, True]:
+    def test_expiration_validation(self):
+        for bad in (
+            "2026-02-30T00:00:00Z",
+            "2026-03-02T00:00Z",
+            "2026-03-02T00:00:00",
+            "2026-03-02T00:00:00.1234Z",
+            "2026-03-02T00:00:00+24:00",
+            None, 0, 1.5, True, self.clock.now + timedelta(days=1),
+        ):
             with self.assertRaises(ValidationError, msg=repr(bad)):
-                self.svc.create_link("https://a.example", ttl_seconds=bad)
+                self.svc.create_link("https://a.example", expires_at=bad)
 
     def test_migration_is_additive(self):
         self.assertEqual(self.repo.schema_version(), 3)

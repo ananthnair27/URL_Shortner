@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 
 from shortener.config import Settings
 from shortener.errors import NotFound, ValidationError
-from shortener.service import LinkService
+from shortener.service import LinkService, is_expired
 from shortener.storage import LinkRepository
 
 
@@ -38,6 +38,30 @@ class LinkServiceTests(unittest.TestCase):
     def test_invalid_alias(self):
         with self.assertRaises(ValidationError):
             self.svc.create_link("https://example.com", "a")
+
+    def test_create_rejects_expiration_at_or_before_now(self):
+        now = self.clock()
+        for label, expires_at in (
+            ("past", now - timedelta(milliseconds=1)),
+            ("equal", now),
+        ):
+            with self.subTest(expiration=label):
+                alias = f"expiry-{label}"
+                with self.assertRaises(ValidationError):
+                    self.svc.create_link("https://example.com", alias, expires_at=expires_at.isoformat())
+                with self.assertRaises(NotFound):
+                    self.svc.get_link(alias)
+
+    def test_expiration_predicate_at_boundary(self):
+        expires_at = self.clock() + timedelta(seconds=1)
+        link = self.svc.create_link("https://example.com", expires_at=expires_at.isoformat())
+
+        self.clock.advance(microseconds=999_999)
+        self.assertFalse(is_expired(link.expires_at, self.clock()), "immediately before expiration")
+        self.clock.advance(microseconds=1)
+        self.assertTrue(is_expired(link.expires_at, self.clock()), "exactly at expiration")
+        self.clock.advance(microseconds=1)
+        self.assertTrue(is_expired(link.expires_at, self.clock()), "immediately after expiration")
 
     def test_resolve_records_click_without_raw_ip(self):
         link = self.svc.create_link("https://example.com")

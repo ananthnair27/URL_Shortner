@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from http.server import ThreadingHTTPServer
-from typing import Optional
+from typing import Callable, Optional
 
 from .api import Api, make_handler
 from .config import Settings
@@ -12,10 +13,15 @@ from .service import LinkService
 from .storage import LinkRepository
 
 
-def create_server(settings: Optional[Settings] = None) -> ThreadingHTTPServer:
+def create_server(
+    settings: Optional[Settings] = None,
+    *,
+    clock: Optional[Callable[[], datetime]] = None,
+) -> ThreadingHTTPServer:
     settings = settings or Settings.from_env()
     repo = LinkRepository(settings.db_path)
-    api = Api(LinkService(repo, settings), settings)
+    service = LinkService(repo, settings) if clock is None else LinkService(repo, settings, clock=clock)
+    api = Api(service, settings)
     server = ThreadingHTTPServer((settings.host, settings.port), make_handler(api))
     server.daemon_threads = True
     return server

@@ -26,5 +26,5 @@ class Link:
             "target_url": self.target_url,
             "created_at": self.created_at.isoformat(),
             "click_count": self.click_count,
-            "expires_at": self.expires_at.isoformat() if self.expires_at else None,
+            "expires_at": self.expires_at.isoformat() if self.expires_at is not None else None,
         }

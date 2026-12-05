@@ -1,9 +1,10 @@
-"""Input validation for target URLs."""
+"""Input validation for link creation."""
 
 from __future__ import annotations
 
 import ipaddress
 import re
+from datetime import datetime, timezone
 from urllib.parse import urlsplit
 
 from .errors import UnsafeUrl, ValidationError
@@ -44,3 +45,36 @@ def validate_target_url(url: object, max_length: int = 2048) -> str:
     if is_unsafe_host(parts.hostname):
         raise UnsafeUrl("target host is internal or not publicly routable")
     return url
+
+
+_EXPIRES_AT_PATTERN = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T"
+    r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    r"(?:\.[0-9]{1,3})?"
+    r"(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+def validate_expires_at(value: object, *, now: datetime | None = None) -> datetime:
+    """Validate a supplied expiration and return it as an aware UTC datetime.
+
+    Call only when the field is present. If supplied, now must be timezone-aware.
+    """
+    message = (
+        "'expires_at' must be an RFC 3339 timestamp with seconds, Z or a numeric "
+        "UTC offset, and at most three fractional digits; leap seconds are not supported"
+    )
+    if not isinstance(value, str) or _EXPIRES_AT_PATTERN.fullmatch(value) is None:
+        raise ValidationError(message)
+
+    try:
+        timestamp = value[:-1] + "+00:00" if value.endswith("Z") else value
+        expires_at = datetime.fromisoformat(timestamp).astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ValidationError(message) from exc
+
+    if now is None:
+        now = datetime.now(timezone.utc)
+    if expires_at <= now:
+        raise ValidationError("'expires_at' must be in the future")
+    return expires_at
