@@ -9,6 +9,67 @@ paths:
       responses:
         "200": {description: Service is up}
   /api/v1/links:
+    get:
+      summary: List shortened links
+      description: |
+        Authentication and permission to list links are required. Only links visible
+        to the caller are included. If no list-specific visibility rule exists, the
+        caller can list only links they own. If ownership cannot be established,
+        listing is denied.
+
+        Visible links are sorted by stored creation time descending, with ties
+        broken by code ascending using case-sensitive ordinal comparison. The
+        offset is applied to this sorted set before the limit. An offset at or
+        beyond the end returns an empty items array.
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: |
+            Maximum number of items to return. If supplied, limit must occur
+            exactly once and its URL-decoded value must contain one or more ASCII
+            decimal digits (0–9) and nothing else. Leading zeros are allowed.
+            The numeric value must be between 1 and 100, inclusive.
+          schema:
+            type: integer
+            default: 20
+            minimum: 1
+            maximum: 100
+        - name: offset
+          in: query
+          required: false
+          description: |
+            Number of visible, sorted items to skip. If supplied, offset must occur
+            exactly once and its URL-decoded value must contain one or more ASCII
+            decimal digits (0–9) and nothing else. Leading zeros are allowed.
+            The numeric value must be between 0 and 2147483647, inclusive.
+          schema:
+            type: integer
+            default: 0
+            minimum: 0
+            maximum: 2147483647
+      responses:
+        "200":
+          description: A page of visible links, which may be empty.
+          headers:
+            Cache-Control:
+              description: Always set to no-store, including for an empty page.
+              required: true
+              schema:
+                type: string
+                enum: [no-store]
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/LinkList"}
+        "400":
+          description: An authorized caller supplied an empty, repeated, malformed, or out-of-range pagination parameter.
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/Error"}
+        "401":
+          description: Authentication is missing or invalid.
+        "403":
+          description: The authenticated caller cannot list links, including when required ownership cannot be established.
     post:
       summary: Create a short link
       requestBody:
@@ -69,6 +130,24 @@ components:
         created_at: {type: string, format: date-time}
         click_count: {type: integer}
         expires_at: {type: string, format: date-time, nullable: true}
+    LinkList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+            required: [code, targetUrl, createdAt]
+            properties:
+              code: {type: string}
+              targetUrl:
+                type: string
+                description: The stored target URL, returned unchanged.
+              createdAt:
+                type: string
+                format: date-time
+                description: The creation time serialized as an RFC 3339 UTC timestamp.
     Stats:
       type: object
       properties:

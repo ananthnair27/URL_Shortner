@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime, timedelta, timezone
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 
 from .codes import generate_code, is_valid_alias
 from .config import Settings
@@ -17,6 +17,10 @@ from .validation import validate_target_url
 MAX_CODE_ATTEMPTS = 5
 MIN_TTL_SECONDS = 60
 MAX_TTL_SECONDS = 365 * 24 * 3600
+
+_Caller = TypeVar("_Caller")
+_OwnerKey = TypeVar("_OwnerKey")
+_VisibilityScope = TypeVar("_VisibilityScope")
 
 
 def _utcnow() -> datetime:
@@ -58,6 +62,40 @@ class LinkService:
         if not MIN_TTL_SECONDS <= ttl_seconds <= MAX_TTL_SECONDS:
             raise ValidationError(f"ttl_seconds must be between {MIN_TTL_SECONDS} and {MAX_TTL_SECONDS}")
         return now + timedelta(seconds=ttl_seconds)
+
+    @staticmethod
+    def resolve_list_scope(
+        caller: Optional[_Caller],
+        *,
+        collection_policy: Optional[Callable[[Optional[_Caller]], Optional[_VisibilityScope]]],
+        verified_owner_key: Callable[[_Caller], Optional[_OwnerKey]],
+        owner_scope: Callable[[_OwnerKey], Optional[_VisibilityScope]],
+        authentication_error: Callable[[], ShortenerError],
+        authorization_error: Callable[[], ShortenerError],
+    ) -> _VisibilityScope:
+        """Resolve visibility before querying the link collection.
+
+        The authentication layer supplies the authenticated caller, or None.
+        The server-configured policy returns a storage scope or None to deny;
+        only an absent policy permits the ownership fallback. The ownership
+        resolver returns a verified storage owner key or None, and the scope
+        factory must restrict visibility to that exact owner key. The error
+        factories supply the service's standard authentication and denial errors.
+        """
+        if collection_policy is not None:
+            scope = collection_policy(caller)
+            if scope is not None:
+                return scope
+        elif caller is not None:
+            owner_key = verified_owner_key(caller)
+            if owner_key is not None:
+                scope = owner_scope(owner_key)
+                if scope is not None:
+                    return scope
+
+        if caller is None:
+            raise authentication_error()
+        raise authorization_error()
 
     def get_link(self, code: str) -> Link:
         link = self.repo.get_by_code(code)
