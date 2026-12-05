@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import datetime, timezone
 from typing import Callable, Optional, TypeVar
 
 from .codes import generate_code, is_valid_alias
@@ -15,8 +16,11 @@ from .storage import LinkRepository
 from .validation import validate_target_url
 
 MAX_CODE_ATTEMPTS = 5
-MIN_TTL_SECONDS = 60
-MAX_TTL_SECONDS = 365 * 24 * 3600
+_EXPIRATION_OMITTED = object()
+_EXPIRATION_FORMAT = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?P<fraction>\.[0-9]{1,3})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
 
 _Caller = TypeVar("_Caller")
 _OwnerKey = TypeVar("_OwnerKey")
@@ -27,6 +31,11 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def is_expired(expires_at: Optional[datetime], now: datetime) -> bool:
+    """Return whether the expiration instant has been reached."""
+    return expires_at is not None and now >= expires_at
+
+
 class LinkService:
     def __init__(self, repo: LinkRepository, settings: Settings,
                  clock: Callable[[], datetime] = _utcnow) -> None:
@@ -35,33 +44,42 @@ class LinkService:
         self.clock = clock
 
     def create_link(self, target_url: object, custom_alias: Optional[str] = None,
-                    ttl_seconds: object = None) -> Link:
+                    expires_at: object = _EXPIRATION_OMITTED) -> Link:
         url = validate_target_url(target_url, self.settings.max_url_length)
+        expiration = None if expires_at is _EXPIRATION_OMITTED else self._parse_expiration(expires_at)
         now = self.clock()
-        expires_at = self._expiry(now, ttl_seconds)
+        if is_expired(expiration, now):
+            raise ValidationError("expires_at must be strictly later than the current time")
         if custom_alias is not None:
             if not isinstance(custom_alias, str) or not is_valid_alias(custom_alias):
                 raise ValidationError("alias must be 3-32 chars of [A-Za-z0-9_-] and not reserved")
             try:
-                return self.repo.insert_link(custom_alias, url, now, expires_at)
+                return self.repo.insert_link(custom_alias, url, now, expiration)
             except DuplicateCodeError:
                 raise AliasConflict(f"alias '{custom_alias}' is already taken") from None
         for _ in range(MAX_CODE_ATTEMPTS):
             try:
-                return self.repo.insert_link(generate_code(self.settings.code_length), url, now, expires_at)
+                return self.repo.insert_link(generate_code(self.settings.code_length), url, now, expiration)
             except DuplicateCodeError:
                 continue  # random collision: try a new code
         raise ShortenerError("could not allocate a unique code")
 
     @staticmethod
-    def _expiry(now: datetime, ttl_seconds: object) -> Optional[datetime]:
-        if ttl_seconds is None:
-            return None
-        if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
-            raise ValidationError("ttl_seconds must be an integer")
-        if not MIN_TTL_SECONDS <= ttl_seconds <= MAX_TTL_SECONDS:
-            raise ValidationError(f"ttl_seconds must be between {MIN_TTL_SECONDS} and {MAX_TTL_SECONDS}")
-        return now + timedelta(seconds=ttl_seconds)
+    def _parse_expiration(value: object) -> datetime:
+        message = ("expires_at must be an RFC 3339 date-time string with seconds, "
+                   "Z or a numeric UTC offset, and at most three fractional-second digits")
+        if not isinstance(value, str):
+            raise ValidationError(message)
+        match = _EXPIRATION_FORMAT.fullmatch(value)
+        if match is None:
+            raise ValidationError(message)
+        timestamp_format = "%Y-%m-%dT%H:%M:%S"
+        if match.group("fraction") is not None:
+            timestamp_format += ".%f"
+        try:
+            return datetime.strptime(value, timestamp_format + "%z").astimezone(timezone.utc)
+        except (ValueError, OverflowError):
+            raise ValidationError(message) from None
 
     @staticmethod
     def resolve_list_scope(
@@ -103,15 +121,34 @@ class LinkService:
             raise NotFound(f"no link with code '{code}'")
         return link
 
+    def get_link_details(self, code: str, base_url: str) -> dict:
+        """Return metadata even after the link expires."""
+        link = self.get_link(code)
+        now = self.clock()
+        expires_at = link.expires_at
+        details = link.to_dict(base_url)
+        details["expires_at"] = (
+            expires_at.astimezone(timezone.utc).isoformat().removesuffix("+00:00") + "Z"
+            if expires_at is not None else None
+        )
+        details["expired"] = is_expired(expires_at, now)
+        return details
+
     def resolve(self, code: str, referrer: Optional[str] = None, user_agent: Optional[str] = None,
                 client_ip: Optional[str] = None) -> str:
         """Return the target URL and record a click (raw IP is never stored)."""
+        return self.resolve_redirect(code, referrer, user_agent, client_ip).target_url
+
+    def resolve_redirect(self, code: str, referrer: Optional[str] = None,
+                         user_agent: Optional[str] = None, client_ip: Optional[str] = None) -> Link:
+        """Return the resolved link after recording a click for an unexpired redirect."""
         link = self.get_link(code)
-        if link.is_expired(self.clock()):
+        now = self.clock()
+        if is_expired(link.expires_at, now):
             raise LinkExpired(f"link '{code}' has expired")
         self.repo.record_click(link.id, _trim(referrer), _trim(user_agent), self._hash_ip(client_ip),
-                               self.clock())
-        return link.target_url
+                               now)
+        return link
 
     def get_stats(self, code: str) -> dict:
         link = self.get_link(code)

@@ -93,13 +93,14 @@ class LinkRepository:
 
     # -- links --------------------------------------------------------------
     def _row_to_link(self, row: sqlite3.Row) -> Link:
+        expiry_ts = row["expires_at"]
         return Link(
             id=row["id"],
             code=row["code"],
             target_url=row["target_url"],
             created_at=_parse_ts(row["created_at"]),
             click_count=row["click_count"],
-            expires_at=_parse_ts(row["expires_at"]) if row["expires_at"] else None,
+            expires_at=_parse_ts(expiry_ts) if expiry_ts is not None else None,
         )
 
     def insert_link(self, code: str, target_url: str, created_at: datetime,

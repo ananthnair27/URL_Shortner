@@ -62,7 +62,8 @@ class Api:
         if not allowed:
             raise RateLimited(retry_after)
         body = req.json()
-        link = self.service.create_link(body.get("url"), body.get("alias"), body.get("ttl_seconds"))
+        expiration = {"expires_at": body["expires_at"]} if "expires_at" in body else {}
+        link = self.service.create_link(body.get("url"), body.get("alias"), **expiration)
         return ApiResponse(201, link.to_dict(self.settings.base_url),
                            {"Location": f"/api/v1/links/{link.code}"})
 
@@ -82,7 +83,13 @@ class Api:
         return ApiResponse(200, {"items": list(items)}, {"Cache-Control": "no-store"})
 
     def get_link(self, req: "Request") -> ApiResponse:
-        return ApiResponse(200, self.service.get_link(req.params["code"]).to_dict(self.settings.base_url))
+        details = self.service.get_link_details(req.params["code"], self.settings.base_url)
+        expires_at = details.get("expires_at")
+        if expires_at is None:
+            return ApiResponse(200, details)
+        if expires_at.endswith("+00:00"):
+            details = {**details, "expires_at": expires_at.removesuffix("+00:00") + "Z"}
+        return ApiResponse(200, details, {"Cache-Control": "no-store"})
 
     def get_stats(self, req: "Request") -> ApiResponse:
         return ApiResponse(200, self.service.get_stats(req.params["code"]))
@@ -92,9 +99,12 @@ class Api:
         return ApiResponse(204)
 
     def redirect(self, req: "Request") -> ApiResponse:
-        target = self.service.resolve(req.params["code"], req.headers.get("Referer"),
-                                      req.headers.get("User-Agent"), req.client_ip)
-        return ApiResponse(302, None, {"Location": target, "Cache-Control": "no-store"})
+        link = self.service.resolve_redirect(req.params["code"], req.headers.get("Referer"),
+                                             req.headers.get("User-Agent"), req.client_ip)
+        headers = {"Location": link.target_url}
+        if link.expires_at is not None:
+            headers["Cache-Control"] = "no-store"
+        return ApiResponse(302, None, headers)
 
 
 class Request:
@@ -133,8 +143,11 @@ def make_handler(api: Api) -> Callable[..., BaseHTTPRequestHandler]:
             try:
                 resp = self._route(method, path, query_string)
             except ShortenerError as exc:
+                headers = getattr(exc, "headers", None)
+                if exc.http_status == HTTPStatus.GONE and exc.error_code == "link_expired":
+                    headers = {**(headers or {}), "Cache-Control": "no-store"}
                 resp = ApiResponse(exc.http_status, {"error": {"code": exc.error_code, "message": exc.message}},
-                                   getattr(exc, "headers", None))
+                                   headers)
             except Exception:  # noqa: BLE001 - last-resort guard, never leak internals
                 log.exception("unhandled error request_id=%s", request_id)
                 resp = ApiResponse(500, {"error": {"code": "internal_error", "message": "internal error"}})

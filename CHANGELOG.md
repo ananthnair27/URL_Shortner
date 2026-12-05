@@ -1,5 +1,12 @@
 # Changelog
 
+## unreleased - Optional link expiration
+- Add an optional expires_at field to the existing link creation request. When present, it must be a valid timestamp in the supported ISO 8601 format and represent an instant strictly later than the server's current time at validation. Return HTTP 400 using the existing validation error format and do not create a link if the value is invalid, equal to the current time, or in the past.
+- Persist expires_at as a nullable timestamp. Store null when the field is omitted and treat existing links as having no expiration.
+- For an otherwise accessible link on the redirect endpoint, return HTTP 410 Gone without a Location header when expires_at is non-null and the server time is greater than or equal to it. Otherwise, preserve existing redirect behavior. Send Cache-Control: no-store on successful redirects for links with an expiration so cached redirects cannot bypass the expiration check.
+- Include expires_at and expired in every successful response from GET /api/v1/links/{code}. Return expires_at as a UTC timestamp string or null and expired as a boolean. Compute expired at request time using the same rule as the redirect endpoint. Expiration alone does not change the metadata response status.
+- Update the OpenAPI specification to document the optional creation field, supported timestamp format, HTTP 400 validation behavior, HTTP 410 redirect behavior, and the required nullable expires_at and required boolean expired fields in successful link details responses.
+
 ## unreleased - List shortened links
 - Add GET /api/v1/links. Apply the service's authentication and link visibility rules before sorting or paginating. If no list visibility rule exists, require authentication and return only links owned by the caller. If ownership cannot be established, deny listing rather than returning an unscoped collection.
 - Accept optional limit and offset query parameters. Limit defaults to 20 and must be between 1 and 100 inclusive. Offset defaults to 0 and must be between 0 and 2147483647 inclusive. Each supplied parameter must occur exactly once and contain only ASCII decimal digits after URL decoding; leading zeros are allowed. Return HTTP 400 using the service's standard error format if either value is empty, repeated, malformed, or out of range. Validate values without integer overflow.
