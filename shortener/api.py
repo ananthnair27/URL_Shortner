@@ -10,9 +10,11 @@ import uuid
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from typing import Callable, Optional
+from urllib.parse import parse_qs
 
 from .config import Settings
 from .errors import RateLimited, ShortenerError, ValidationError
+from .pagination import InvalidPagination, parse_pagination
 from .ratelimit import TokenBucketLimiter
 from .service import LinkService
 
@@ -24,11 +26,17 @@ CODE = r"(?P<code>[A-Za-z0-9_-]{3,32})"
 ROUTES: list[tuple[str, re.Pattern, str]] = [
     ("GET", re.compile(r"^/healthz$"), "health"),
     ("POST", re.compile(r"^/api/v1/links$"), "create_link"),
+    ("GET", re.compile(r"^/api/v1/links$"), "list_links"),
     ("GET", re.compile(rf"^/api/v1/links/{CODE}$"), "get_link"),
     ("GET", re.compile(rf"^/api/v1/links/{CODE}/stats$"), "get_stats"),
     ("DELETE", re.compile(rf"^/api/v1/links/{CODE}$"), "delete_link"),
     ("GET", re.compile(rf"^/{CODE}$"), "redirect"),
 ]
+
+
+class _QueryValues(dict[str, list[str]]):
+    def getlist(self, key: str) -> list[str]:
+        return self.get(key, [])
 
 
 class ApiResponse:
@@ -58,6 +66,21 @@ class Api:
         return ApiResponse(201, link.to_dict(self.settings.base_url),
                            {"Location": f"/api/v1/links/{link.code}"})
 
+    def list_links(self, req: "Request") -> ApiResponse:
+        # The service must establish a visibility scope or raise its standard auth error.
+        authorize = getattr(self.service, "authorize_list_links", None)
+        scope = authorize(req.headers) if authorize is not None else None
+        if not scope:
+            return ApiResponse(403, {"error": {"code": "forbidden", "message": "link listing is not permitted"}})
+
+        query = _QueryValues(parse_qs(req.query_string, keep_blank_values=True))
+        try:
+            limit, offset = parse_pagination(query)
+        except InvalidPagination as exc:
+            raise ValidationError(str(exc)) from None
+        items = self.service.list_links(scope, limit=limit, offset=offset)
+        return ApiResponse(200, {"items": list(items)}, {"Cache-Control": "no-store"})
+
     def get_link(self, req: "Request") -> ApiResponse:
         return ApiResponse(200, self.service.get_link(req.params["code"]).to_dict(self.settings.base_url))
 
@@ -75,9 +98,11 @@ class Api:
 
 
 class Request:
-    def __init__(self, method: str, path: str, headers, body: bytes, client_ip: str, params: dict) -> None:
+    def __init__(self, method: str, path: str, headers, body: bytes, client_ip: str, params: dict,
+                 *, query_string: str = "") -> None:
         self.method, self.path, self.headers = method, path, headers
         self.body, self.client_ip, self.params = body, client_ip, params
+        self.query_string = query_string
 
     def json(self) -> dict:
         if not self.body:
@@ -104,9 +129,9 @@ def make_handler(api: Api) -> Callable[..., BaseHTTPRequestHandler]:
         def _dispatch(self, method: str) -> None:
             started = time.perf_counter()
             request_id = self.headers.get("X-Request-ID") or uuid.uuid4().hex
-            path = self.path.split("?", 1)[0]
+            path, _, query_string = self.path.partition("?")
             try:
-                resp = self._route(method, path)
+                resp = self._route(method, path, query_string)
             except ShortenerError as exc:
                 resp = ApiResponse(exc.http_status, {"error": {"code": exc.error_code, "message": exc.message}},
                                    getattr(exc, "headers", None))
@@ -118,7 +143,7 @@ def make_handler(api: Api) -> Callable[..., BaseHTTPRequestHandler]:
                                  "status": resp.status,
                                  "ms": round((time.perf_counter() - started) * 1000, 2)}))
 
-        def _route(self, method: str, path: str) -> ApiResponse:
+        def _route(self, method: str, path: str, query_string: str = "") -> ApiResponse:
             path_matched = False
             for route_method, pattern, name in ROUTES:
                 match = pattern.match(path)
@@ -131,7 +156,8 @@ def make_handler(api: Api) -> Callable[..., BaseHTTPRequestHandler]:
                 if length > settings.max_body_bytes:
                     return ApiResponse(413, {"error": {"code": "payload_too_large", "message": "body too large"}})
                 body = self.rfile.read(length) if length else b""
-                req = Request(method, path, self.headers, body, self.client_address[0], match.groupdict())
+                req = Request(method, path, self.headers, body, self.client_address[0], match.groupdict(),
+                              query_string=query_string)
                 return getattr(api, name)(req)
             if path_matched:
                 return ApiResponse(405, {"error": {"code": "method_not_allowed", "message": method}})

@@ -62,7 +62,7 @@ class ExpiryTests(unittest.TestCase):
                 self.svc.create_link("https://a.example", ttl_seconds=bad)
 
     def test_migration_is_additive(self):
-        self.assertEqual(self.repo.schema_version(), 2)
+        self.assertEqual(self.repo.schema_version(), 3)
         cols = [r[1] for r in self.repo._conn.execute("PRAGMA table_info(links)")]
         self.assertIn("expires_at", cols)
 
